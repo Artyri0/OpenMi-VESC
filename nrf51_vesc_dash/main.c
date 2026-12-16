@@ -52,6 +52,7 @@
 #define COMM_GET_VALUES             4
 #define COMM_SET_CURRENT            6
 #define COMM_SET_CURRENT_BRAKE      7
+#define COMM_ALIVE                  30
 #define COMM_SET_MCCONF             13
 #define COMM_GET_MCCONF             14
 #define COMM_SET_APPCONF            16
@@ -60,8 +61,16 @@
 #define COMM_ERASE_NEW_APP          30
 #define COMM_WRITE_NEW_APP_DATA     31
 #define COMM_OTA_FINISH             32
-#define COMM_GET_VALUES_SETUP       50
+#define COMM_GET_VALUES_SETUP       47
+#define COMM_GET_VALUES_SELECTIVE   50
+#define COMM_GET_VALUES_SETUP_SELECTIVE 51
+#define COMM_GET_IMU_DATA           65
+#define COMM_GET_DECODED_PPM        31
+#define COMM_GET_DECODED_ADC        32
+#define COMM_GET_DECODED_CHUK       33
+#define COMM_GET_DECODED_BALANCE    79
 #define COMM_BMS_GET_VALUES         96
+#define COMM_GET_STATS              128
 #define CAMILO_FROM_DASH            200
 #define CAMILO_TO_DASH              201
 #define OTA_DASH_BEGIN              210
@@ -97,9 +106,9 @@ typedef struct {
 #define APP_TIMER_OP_QUEUE_SIZE         6
 
 #define MIN_CONN_INTERVAL               MSEC_TO_UNITS(7.5, UNIT_1_25_MS)
-#define MAX_CONN_INTERVAL               MSEC_TO_UNITS(15, UNIT_1_25_MS)
+#define MAX_CONN_INTERVAL               MSEC_TO_UNITS(7.5, UNIT_1_25_MS)
 #define SLAVE_LATENCY                   0
-#define CONN_SUP_TIMEOUT                MSEC_TO_UNITS(4000, UNIT_10_MS)
+#define CONN_SUP_TIMEOUT                MSEC_TO_UNITS(6000, UNIT_10_MS)
 #define FIRST_CONN_PARAMS_UPDATE_DELAY  APP_TIMER_TICKS(300, APP_TIMER_PRESCALER)
 #define NEXT_CONN_PARAMS_UPDATE_DELAY   APP_TIMER_TICKS(30000, APP_TIMER_PRESCALER)
 #define MAX_CONN_PARAMS_UPDATE_COUNT    3
@@ -129,7 +138,7 @@ static uint32_t    m_last_adc_tx_ms = 0;
 static uint32_t    m_last_camilo_ms = 0;
 static uint8_t     m_dash_poll_cmd  = 0xFFU;
 static uint32_t    m_dash_poll_ms   = 0;
-#define BLE_IN_RING_SIZE 512
+#define BLE_IN_RING_SIZE 1024
 static uint8_t     m_ble_in_ring[BLE_IN_RING_SIZE];
 static volatile uint16_t m_ble_in_head = 0;
 static volatile uint16_t m_ble_in_tail = 0;
@@ -140,6 +149,13 @@ static volatile uint16_t m_ble_out_head = 0;
 static volatile uint16_t m_ble_out_tail = 0;
 static bool        m_throttle_active = false;
 static bool        m_has_camilo_flags = false;
+static volatile bool m_esc_reply_pending = false;
+static volatile uint8_t m_esc_reply_cmd = 0xFFU;
+static uint32_t    m_esc_reply_ms     = 0;
+static uint32_t    m_esc_reply_tmo    = 12U;
+static uint8_t     m_esc_retry_frame[16];
+static uint8_t     m_esc_retry_len     = 0;
+static uint8_t     m_esc_retry_count   = 0;
 static volatile bool     m_flash_done = false;
 static volatile uint32_t m_flash_err  = 0;
 static bool        m_boot_confirmed   = false;
@@ -156,6 +172,14 @@ static uint8_t     m_ble_rx_st        = 0;
 static volatile uint32_t m_dbg_ble_rx = 0;
 static volatile uint32_t m_dbg_uart_pkt = 0;
 static volatile uint32_t m_dbg_ble_err = 0;
+static volatile uint32_t m_dbg_ble_in_drop = 0;
+static volatile uint32_t m_dbg_ble_out_drop = 0;
+static volatile uint32_t m_dbg_uart_err = 0;
+static volatile uint32_t m_dbg_uart_rx_drop = 0;
+static volatile uint32_t m_dbg_wait_sent = 0;
+static volatile uint32_t m_dbg_wait_match = 0;
+static volatile uint32_t m_dbg_wait_timeout = 0;
+static volatile uint32_t m_dbg_wait_retry = 0;
 static volatile uint8_t  m_dbg_last_cmd = 0xFFU;
 static volatile uint8_t  m_dbg_ble_head[6];
 static volatile uint16_t m_dbg_ble_len = 0;
@@ -306,7 +330,7 @@ static uint16_t vesc_crc16(const uint8_t * buf, uint16_t len) {
 }
 
 /* ---------------- 1-Wire Half-Duplex UART0 (P0.15 / P0.20) ---------------- */
-#define UART_RX_RING_SIZE 1024
+#define UART_RX_RING_SIZE 512
 static volatile uint8_t  m_uart_rx_ring[UART_RX_RING_SIZE];
 static volatile uint16_t m_uart_rx_head = 0;
 static volatile uint16_t m_uart_rx_tail = 0;
@@ -322,10 +346,13 @@ void UART0_IRQHandler(void) {
         if (next != m_uart_rx_tail) {
             m_uart_rx_ring[m_uart_rx_head] = b;
             m_uart_rx_head = next;
+        } else {
+            m_dbg_uart_rx_drop++;
         }
     }
     if (NRF_UART0->EVENTS_ERROR) {
         NRF_UART0->EVENTS_ERROR = 0;
+        m_dbg_uart_err++;
         NRF_UART0->ERRORSRC = NRF_UART0->ERRORSRC;
     }
 }
@@ -435,6 +462,7 @@ static void ble_send_bytes(const uint8_t * data, uint16_t len) {
         if (next >= BLE_OUT_RING_SIZE) next = 0U;
         if (next == m_ble_out_tail) {
             m_dbg_ble_err = BLE_ERROR_NO_TX_PACKETS;
+            m_dbg_ble_out_drop++;
             break;
         }
         m_ble_out_ring[m_ble_out_head] = data[i];
@@ -497,13 +525,23 @@ static void nus_data_handler(ble_nus_t * p_nus, uint8_t * p_data, uint16_t lengt
         return;
     }
     if (length >= 4 && memcmp(p_data, "diag", 4) == 0) {
-        char msg[100];
-        snprintf(msg, sizeof(msg), "URX=%lu BRX=%lu PKT=%lu LC=%02X BE=%lu N=%u BL=%u %02X%02X%02X%02X\n",
+        char msg[280];
+        snprintf(msg, sizeof(msg), "URX=%lu BRX=%lu PKT=%lu LC=%02X BE=%lu IDROP=%lu ODROP=%lu UERR=%lu UDROP=%lu W=%lu M=%lu T=%lu R=%lu P=%u C=%02X N=%u BL=%u %02X%02X%02X%02X\n",
                  (unsigned long)m_uart_rx_cnt,
                  (unsigned long)m_dbg_ble_rx,
                  (unsigned long)m_dbg_uart_pkt,
                  (unsigned int)m_dbg_last_cmd,
                  (unsigned long)m_dbg_ble_err,
+                 (unsigned long)m_dbg_ble_in_drop,
+                 (unsigned long)m_dbg_ble_out_drop,
+                 (unsigned long)m_dbg_uart_err,
+                 (unsigned long)m_dbg_uart_rx_drop,
+                 (unsigned long)m_dbg_wait_sent,
+                 (unsigned long)m_dbg_wait_match,
+                 (unsigned long)m_dbg_wait_timeout,
+                 (unsigned long)m_dbg_wait_retry,
+                 (unsigned int)m_esc_reply_pending,
+                 (unsigned int)m_esc_reply_cmd,
                  (unsigned int)m_nus.is_notification_enabled,
                  (unsigned int)m_dbg_ble_len,
                  (unsigned int)m_dbg_ble_head[0], (unsigned int)m_dbg_ble_head[1],
@@ -579,7 +617,10 @@ static void nus_data_handler(ble_nus_t * p_nus, uint8_t * p_data, uint16_t lengt
     m_dash_poll_cmd  = 0xFFU;
     for (uint16_t i = 0; i < length; i++) {
         uint16_t next = (m_ble_in_head + 1U) & (BLE_IN_RING_SIZE - 1U);
-        if (next == m_ble_in_tail) break;
+        if (next == m_ble_in_tail) {
+            m_dbg_ble_in_drop += length - i;
+            break;
+        }
         m_ble_in_ring[m_ble_in_head] = p_data[i];
         m_ble_in_head = next;
     }
@@ -681,6 +722,13 @@ static void process_uart_rx(void) {
                         if (m_dash_poll_cmd != 0xFFU && pl[0] == m_dash_poll_cmd) {
                             m_dash_poll_cmd = 0xFFU;
                         }
+                        if (!is_dash_reply && m_esc_reply_pending && pl[0] == m_esc_reply_cmd) {
+                            m_esc_reply_pending = false;
+                            m_esc_reply_cmd = 0xFFU;
+                            m_esc_retry_len = 0U;
+                            m_esc_retry_count = 0U;
+                            m_dbg_wait_match++;
+                        }
                         m_dbg_uart_pkt++;
                         m_dbg_last_cmd = pl[0];
                         if (m_conn_handle != BLE_CONN_HANDLE_INVALID && !is_dash_reply) {
@@ -746,7 +794,8 @@ static void run_tick_10ms(void) {
     }
 
     bool uart_starving = (m_last_uart_rx_ms != 0U) && ((m_ms_ticks - m_last_uart_rx_ms) > 1000U);
-    bool waiting_reply = (m_dash_poll_cmd != 0xFFU) && ((m_ms_ticks - m_dash_poll_ms) < 30U);
+    bool waiting_reply = ((m_dash_poll_cmd != 0xFFU) && ((m_ms_ticks - m_dash_poll_ms) < 30U)) ||
+                         (m_esc_reply_pending && ((m_ms_ticks - m_esc_reply_ms) < 30U));
     if (m_powered && (ble_quiet || uart_starving) && !waiting_reply && !m_dash_ota_active && !m_esc_ota_active && (m_ble_in_head == m_ble_in_tail)) {
         if ((uart_starving && (m_ms_ticks - m_last_camilo_ms) >= 200U) || (!uart_starving && (ctrl_div % 4U) == 0U)) {
             uint8_t pl = CAMILO_TO_DASH;
@@ -865,6 +914,10 @@ static void on_ble_evt(ble_evt_t * p_ble_evt) {
             m_ble_conn_ms    = m_ms_ticks;
             m_last_ble_tx_ms = m_ms_ticks;
             m_dash_poll_cmd  = 0xFFU;
+            m_esc_reply_pending = false;
+            m_esc_reply_cmd = 0xFFU;
+            m_esc_retry_len = 0U;
+            m_esc_retry_count = 0U;
             m_ble_rx_st = 0; m_ble_raw_idx = 0; m_ble_bypass_rem = 0;
             break;
 
@@ -877,6 +930,10 @@ static void on_ble_evt(ble_evt_t * p_ble_evt) {
             m_dash_ota_active = false;
             m_esc_ota_active  = false;
             m_ota_done_flag   = false;
+            m_esc_reply_pending = false;
+            m_esc_reply_cmd = 0xFFU;
+            m_esc_retry_len = 0U;
+            m_esc_retry_count = 0U;
             m_ble_rx_st = 0; m_ble_raw_idx = 0; m_ble_bypass_rem = 0;
             break;
 
@@ -1073,6 +1130,23 @@ static void process_ble_in(void) {
     static uint8_t raw_buf[300];
 
     while (m_ble_in_tail != m_ble_in_head) {
+        if (!m_dash_ota_active && m_esc_reply_pending) {
+            if ((m_ms_ticks - m_esc_reply_ms) < m_esc_reply_tmo) {
+                break;
+            }
+            if (m_esc_retry_count == 0U && m_esc_retry_len > 0U) {
+                m_esc_retry_count = 1U;
+                m_esc_reply_ms = m_ms_ticks;
+                m_dbg_wait_retry++;
+                uart_hd_send(m_esc_retry_frame, m_esc_retry_len);
+                break;
+            }
+            m_esc_reply_pending = false;
+            m_esc_reply_cmd = 0xFFU;
+            m_esc_retry_len = 0U;
+            m_esc_retry_count = 0U;
+            m_dbg_wait_timeout++;
+        }
         if (m_ble_bypass_rem > 0) {
             uint8_t chunk[64];
             uint16_t n = 0;
@@ -1165,9 +1239,51 @@ static void process_ble_in(void) {
                             }
                             if (!m_dash_ota_active) {
                                 uart_hd_send(raw_buf, m_ble_raw_idx);
+                                /* GET_STATS is polled by VESC Tool, but this ESC firmware
+                                 * has no COMM_GET_STATS handler and sends no reply. Don't
+                                 * stall the BLE command stream waiting for one. */
+                                bool wait_for_reply = valid && (
+                                    cmd == COMM_FW_VERSION ||
+                                    cmd == COMM_GET_VALUES ||
+                                    cmd == COMM_GET_MCCONF ||
+                                    cmd == COMM_GET_APPCONF ||
+                                    cmd == COMM_GET_VALUES_SETUP ||
+                                    cmd == COMM_GET_VALUES_SELECTIVE ||
+                                    cmd == COMM_GET_VALUES_SETUP_SELECTIVE ||
+                                    cmd == COMM_GET_IMU_DATA ||
+                                    cmd == COMM_GET_DECODED_PPM ||
+                                    cmd == COMM_GET_DECODED_ADC ||
+                                    cmd == COMM_GET_DECODED_CHUK ||
+                                    cmd == COMM_GET_DECODED_BALANCE ||
+                                    cmd == COMM_BMS_GET_VALUES);
+                                if (!m_dash_ota_active && wait_for_reply) {
+                                    m_esc_reply_pending = true;
+                                    m_esc_reply_cmd = cmd;
+                                    m_esc_reply_ms = m_ms_ticks;
+                                    m_esc_retry_len = 0U;
+                                    m_esc_retry_count = 0U;
+                                    if (m_ble_raw_idx <= sizeof(m_esc_retry_frame) &&
+                                        (cmd == COMM_FW_VERSION || cmd == COMM_GET_VALUES ||
+                                         cmd == COMM_GET_VALUES_SETUP || cmd == COMM_GET_VALUES_SELECTIVE ||
+                                         cmd == COMM_GET_VALUES_SETUP_SELECTIVE || cmd == COMM_GET_IMU_DATA ||
+                                         cmd == COMM_GET_DECODED_PPM || cmd == COMM_GET_DECODED_ADC ||
+                                         cmd == COMM_GET_DECODED_CHUK || cmd == COMM_GET_DECODED_BALANCE ||
+                                         cmd == COMM_BMS_GET_VALUES)) {
+                                        memcpy(m_esc_retry_frame, raw_buf, m_ble_raw_idx);
+                                        m_esc_retry_len = (uint8_t)m_ble_raw_idx;
+                                    }
+                                    /* m_ms_ticks advances in 10 ms steps. Give the
+                                     * half-duplex STM32 enough time to finish larger
+                                     * telemetry replies before releasing the next query. */
+                                    m_esc_reply_tmo = 120U;
+                                    m_dbg_wait_sent++;
+                                }
                             }
                         }
                         m_ble_raw_idx = 0; m_ble_rx_st = 0;
+                        if (!m_dash_ota_active && m_esc_reply_pending) {
+                            break;
+                        }
                     }
                     break;
             }
@@ -1208,7 +1324,7 @@ int main(void) {
     for (;;) {
         if (m_ble_in_tail != m_ble_in_head) {
             /* Let any in-flight dashboard poll reply finish before taking the 1-wire bus */
-            for (int w = 0; w < 15 && m_dash_poll_cmd != 0xFFU && (m_ms_ticks - m_dash_poll_ms) < 40U; w++) {
+            for (int w = 0; w < 4 && m_dash_poll_cmd != 0xFFU && (m_ms_ticks - m_dash_poll_ms) < 40U; w++) {
                 process_uart_rx();
                 ble_drain_tx();
                 nrf_delay_ms(1);

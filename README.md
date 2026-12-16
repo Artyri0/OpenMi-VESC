@@ -1,3 +1,6 @@
+> [!WARNING]
+> This firmware is provided “as is”. Flashing or using it may damage your scooter, cause unsafe operation, or result in personal injury or property damage. The author accepts no responsibility for any damage, losses, or injuries resulting from its use. You assume all risks when using or flashing this firmware. Verify compatibility and understand the risks before proceeding.
+
 # OpenMi-VESC (Beta)
 
 Native VESC firmware for Xiaomi M365 / Pro scooters:
