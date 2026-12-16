@@ -11,9 +11,9 @@ Native VESC firmware for Xiaomi M365 / Pro scooters:
 
 ---
 
-## Hardware & Wiring (No Soldering Mods Needed)
+## Hardware & Wiring
 
-You do **not** need to solder resistors, add an ESP32, or modify the controller hardware. You only need an **ST-Link V2** for the initial flash of both boards. After that, both boards support wireless BLE OTA updates (`XDAS` for dashboard, `XESC` for controller).
+An **ST-Link V2** is required for the initial flash of both boards. Connecting it may require soldering temporary wires to the SWD pads. On the stock Xiaomi Pro dashboard, **C2 must be desoldered/removed** to make SWD flashing possible. Do not confuse this with adding a resistor or modifying the controller. After initial setup, both boards support wireless BLE OTA updates (`XDAS` for dashboard, `XESC` for controller).
 
 ### Dashboard (BLE board — nRF51822)
 
@@ -41,7 +41,7 @@ Connect ST-Link V2:
 
 ## Flashing (Initial SWD Install)
 
-Install `openocd` (Linux or Windows) and run the scripts for your OS:
+Install `openocd` (Linux or Windows) and run the scripts for your OS. These scripts use an existing OpenOCD installation; they do not install system packages automatically.
 
 **Linux:**
 ```bash
@@ -55,6 +55,24 @@ chmod +x flash_drv.sh flash_ble.sh
 flash_drv.bat
 flash_ble.bat
 ```
+
+## Wireless OTA Updates
+
+The OTA launchers create a local Python virtual environment and install the `bleak` dependency on first use. Python 3 is required. The launchers and flasher output are in English and show an upload progress bar.
+
+**Linux:**
+```bash
+./flash_dashboard_ota.sh [BLE_ADDRESS]
+./flash_controller_ota.sh [BLE_ADDRESS]
+```
+
+**Windows:**
+```bat
+flash_dashboard_ota.bat [BLE_ADDRESS]
+flash_controller_ota.bat [BLE_ADDRESS]
+```
+
+If no BLE address is supplied, the flasher scans for `Xiaomi-VESC` / `Xiaomi-VESC-DFU`. Firmware packages are in `firmware/`. The dashboard package contains the telemetry update; the controller package is the OpenMi baseline build.
 
 Once flashed, disconnect the ST-Link, plug the dashboard into the scooter, and turn it on.
 
